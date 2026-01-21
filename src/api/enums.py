@@ -1,15 +1,20 @@
-class Enumeration:
-    CHOICES = None  # this is populated in the subclasses
-
-    @classmethod
-    def tuple_choices(cls):
-        return [(choice, choice) for choice in cls.CHOICES]
+from enum import Enum
 
 
-class TypeEnum(Enumeration):
-    STR = "str"
-    INT = "int"
+class FieldType(str, Enum):
+    """Supported field types for dynamic tables."""
+
+    STRING = "str"
+    INTEGER = "int"
     FLOAT = "float"
     BOOLEAN = "bool"
 
-    CHOICES = (STR, INT, FLOAT, BOOLEAN)
+    @classmethod
+    def choices(cls) -> list[tuple[str, str]]:
+        """Return choices for Django model field."""
+        return [(member.value, member.name) for member in cls]
+
+    @classmethod
+    def values(cls) -> list[str]:
+        """Return list of all valid values."""
+        return [member.value for member in cls]

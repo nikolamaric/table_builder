@@ -1,7 +1,10 @@
+import logging
+
+from rest_framework import status
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from api.models import Table
 from api.serializers import (
     CreateDynamicTableSerializer,
     DynamicTableInfoSerializer,
@@ -9,111 +12,215 @@ from api.serializers import (
 )
 from api.utils import (
     DynamicModel,
+    DynamicModelError,
+    TableNotFoundError,
     create_dynamic_model_by_table_id,
-    update_fields_in_dynamic_model_by_table_id,
+    get_table_or_raise,
+    update_fields_in_dynamic_model,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class StandardResultsSetPagination(PageNumberPagination):
+    """Standard pagination for list endpoints."""
+
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 1000
 
 
 class DynamicTableCreateView(APIView):
+    """Create a new dynamic table."""
+
     def post(self, request):
         """
-        Create a new dynamic table
+        Create a new dynamic table with the specified fields.
+
+        Request body:
+            - name: The external name for the table
+            - fields: Dictionary mapping field names to their types
+
+        Returns:
+            201: Table created successfully with table info
+            400: Validation error or creation failed
         """
         serializer = CreateDynamicTableSerializer(data=request.data)
 
         if not serializer.is_valid():
-            return Response(data={"msg": serializer.errors}, status=400)
+            return Response(
+                data={"error": "Validation failed", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        table_name = serializer.validated_data.get("name")
-        fields = serializer.validated_data.get("fields")
+        table_name = serializer.validated_data["name"]
+        fields = serializer.validated_data["fields"]
 
         try:
-            dynamic_table = DynamicModel(raw_fields=fields).create_table(external_name=table_name)
-        except Exception as e:
-            return Response(data={"msg": str(e)}, status=400)
+            table = DynamicModel(raw_fields=fields).create_table(external_name=table_name)
+            logger.info(f"Created dynamic table '{table_name}' with id {table.id}")
+        except DynamicModelError as e:
+            logger.error(f"Failed to create table '{table_name}': {e}")
+            return Response(
+                data={"error": "Failed to create table", "details": str(e)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        table = Table.objects.get(id=dynamic_table.id)
-        fields = table.fields
+        response_data = DynamicTableInfoSerializer({
+            "table": table,
+            "fields": table.fields.all(),
+        }).data
 
-        res = DynamicTableInfoSerializer(dict(table=table, fields=fields)).data
-        return Response(data=res, status=201)
+        return Response(data=response_data, status=status.HTTP_201_CREATED)
 
 
 class DynamicTableUpdateView(APIView):
+    """Update an existing dynamic table by adding new fields."""
+
     def put(self, request, table_id):
         """
-        Update a dynamic table - add new fields
+        Add new fields to an existing dynamic table.
+
+        Path parameters:
+            - table_id: The ID of the table to update
+
+        Request body:
+            - fields: Dictionary mapping new field names to their types
+
+        Returns:
+            200: Table updated successfully with updated table info
+            400: Validation error or update failed
+            404: Table not found
         """
-
-        table = Table.objects.filter(id=table_id).first()
-
-        if not table:
-            return Response(data={"msg": f"Table with id: {table_id} does not exist."}, status=404)
+        try:
+            table = get_table_or_raise(table_id)
+        except TableNotFoundError as e:
+            return Response(
+                data={"error": str(e)},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         serializer = CreateDynamicTableSerializer(data=request.data, partial=True)
 
         if not serializer.is_valid():
-            return Response(data={"msg": serializer.errors}, status=400)
+            return Response(
+                data={"error": "Validation failed", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         fields = serializer.validated_data.get("fields")
+        if not fields:
+            return Response(
+                data={"error": "No fields provided for update"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
-            # Update the fields in the dynamic model
-            update_fields_in_dynamic_model_by_table_id(table_id=table_id, field_mappings=fields)
-        except Exception as e:
-            return Response(data={"msg": str(e)}, status=400)
+            update_fields_in_dynamic_model(table=table, field_mappings=fields)
+            logger.info(f"Updated dynamic table id={table_id} with new fields")
+        except DynamicModelError as e:
+            logger.error(f"Failed to update table id={table_id}: {e}")
+            return Response(
+                data={"error": "Failed to update table", "details": str(e)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        table = Table.objects.get(id=table_id)
-        fields = table.fields
+        # Refresh to get updated fields
+        table.refresh_from_db()
+        response_data = DynamicTableInfoSerializer({
+            "table": table,
+            "fields": table.fields.all(),
+        }).data
 
-        res = DynamicTableInfoSerializer(dict(table=table, fields=fields)).data
-        return Response(data=res, status=201)
+        return Response(data=response_data, status=status.HTTP_200_OK)
 
 
 class DynamicTableRowCreateView(APIView):
+    """Create a new row in a dynamic table."""
+
     def post(self, request, table_id):
         """
-        Create a new row in a dynamic table
+        Insert a new row into a dynamic table.
+
+        Path parameters:
+            - table_id: The ID of the table to insert into
+
+        Request body:
+            - Field values matching the table schema
+
+        Returns:
+            201: Row created successfully
+            400: Validation error
+            404: Table not found
         """
+        try:
+            get_table_or_raise(table_id)
+        except TableNotFoundError as e:
+            return Response(
+                data={"error": str(e)},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-        table = Table.objects.filter(id=table_id).first()
-
-        if not table:
-            return Response(data={"msg": f"Table with id: {table_id} does not exist."}, status=404)
-
-        # Get the dynamic model type from the table_id
         dynamic_model_type = create_dynamic_model_by_table_id(table_id=table_id)
-
-        # Get the dynamic serializer class from the dynamic model type
-        serializer = get_dynamic_serializer_class(dynamic_model=dynamic_model_type)(data=request.data)
+        serializer_class = get_dynamic_serializer_class(dynamic_model=dynamic_model_type)
+        serializer = serializer_class(data=request.data)
 
         if not serializer.is_valid():
-            return Response(data={"msg": serializer.errors}, status=400)
+            return Response(
+                data={"error": "Validation failed", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        dynamic_model_type.objects.create(**serializer.validated_data)
-        return Response(status=201)
+        instance = dynamic_model_type.objects.create(**serializer.validated_data)
+        logger.info(f"Created row id={instance.id} in table id={table_id}")
+
+        return Response(
+            data={"id": instance.id, "message": "Row created successfully"},
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class DynamicTableRowListView(APIView):
+    """List all rows in a dynamic table with pagination."""
+
+    pagination_class = StandardResultsSetPagination
+
     def get(self, request, table_id):
         """
-        Get all rows in a dynamic table
+        Retrieve all rows from a dynamic table.
+
+        Path parameters:
+            - table_id: The ID of the table to retrieve rows from
+
+        Query parameters:
+            - page: Page number (default: 1)
+            - page_size: Number of items per page (default: 100, max: 1000)
+
+        Returns:
+            200: Paginated list of rows
+            404: Table not found
         """
+        try:
+            get_table_or_raise(table_id)
+        except TableNotFoundError as e:
+            return Response(
+                data={"error": str(e)},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-        table = Table.objects.filter(id=table_id).first()
-
-        if not table:
-            return Response(data={"msg": f"Table with id: {table_id} does not exist."}, status=404)
-
-        # Get the dynamic model type from the table_id
         dynamic_model_type = create_dynamic_model_by_table_id(table_id=table_id)
+        queryset = dynamic_model_type.objects.all().order_by("id")
 
-        # Get the table rows from the table model
-        table_rows = dynamic_model_type.objects.all()
+        # Apply pagination
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(queryset, request)
 
-        # Serialize the table rows
-        serialized_table_rows = get_dynamic_serializer_class(dynamic_model=dynamic_model_type)(
-            table_rows, many=True
-        ).data
+        serializer_class = get_dynamic_serializer_class(dynamic_model=dynamic_model_type)
 
-        return Response(data=serialized_table_rows, status=200)
+        if page is not None:
+            serializer = serializer_class(page, many=True)
+            return paginator.get_paginated_response(serializer.data)
+
+        # Fallback if pagination is disabled
+        serializer = serializer_class(queryset, many=True)
+        return Response(data=serializer.data, status=status.HTTP_200_OK)
